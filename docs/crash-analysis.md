@@ -13,13 +13,24 @@ How to read the *Tested* column. **test** = an automated test that runs against 
 ## The flow, step by step
 
 ```text
- buyer -> (1) join queue -> (2) poll, admitted -> (3) POST /holds -> (4) pass check -> (5) gate claim
-       -> (6) reserve: read or lock -> (7) write the hold -> (8) commit -> (9) gate extend -> (10) reply
-       -> (11) POST /holds/confirm -> (12) payment marker -> (13) payment -> (14) confirm: write booking, commit
-       -> (15) gate sold marker -> (16) reply
+ A. JOIN THE WAITING ROOM (optional)
+    (1) join the queue  ->  (2) poll until admitted, receive a pass
 
- failure path:  (17) payment fails or times out -> release        (18) a hold simply expires on the clock
+ B. HOLD
+    (3) POST /holds  ->  (4) pass check  ->  (5) gate claim (Redis)
+        ->  (6) reserve: read or lock  ->  (7) write the hold  ->  (8) COMMIT
+        ->  (9) gate extend (Redis)  ->  (10) reply
+
+ C. CONFIRM
+    (11) POST /holds/confirm  ->  (12) payment marker  ->  (13) payment
+         ->  (14) write the booking  ->  COMMIT  ->  (15) gate sold marker (Redis)  ->  (16) reply
+
+ D. OFF THE MAIN PATH
+    (17) the payment fails or times out  ->  the hold is released
+    (18) the buyer never confirms        ->  the hold expires on the database clock
 ```
+
+The two COMMITs, at the end of (8) and in (14), are the points of no return: before one, nothing exists; after it, the hold or the booking does. The step numbers above name stages of the flow; the rows of the table below are numbered separately, because each row is a failure case and several rows can fall between two steps.
 
 | # | Failure at this point | What is left behind | Recovery | Double sale or duplicate? | Tested |
 |---|---|---|---|---|---|
@@ -35,11 +46,11 @@ How to read the *Tested* column. **test** = an automated test that runs against 
 | 9 | The API dies **after the commit, before the reply** (the client never learns it worked) | The hold exists, in full | The client retries with the **same request id**: the same hold comes back, with the same expiry (a retry never extends it) | No | simulated: `hold retry with the same request id is idempotent` (a retry sent by hand); real kill: `TestRow9KilledBeforeHoldReply` |
 | 10 | The API dies **after the commit, before the gate is extended** | The hold in Postgres; in Redis only a 2 s claim | The claim lapses; later buyers pass the empty gate, the database refuses them, and the gate refills from that answer | No | test `TestEmptiedGateIsSafeAndRefillsFromTheDatabase` (gate wiped); real kill: `TestRow10KilledBeforeGateExtend` |
 | 11 | Postgres is **down or restarting** during a reserve | Nothing committed; in-flight transactions roll back | The API returns an error; the client treats the outcome as unknown and retries with the same request id. When Postgres returns, work resumes | No | real restarts under load: `bench e4` plan `postgres-restart` (15 restarts, 0 violations, see [benchmarks.md](benchmarks.md)) |
-| 12 | The API dies **after the payment marker commits, before the payment starts** | The marker (`payment_started_at`) | Retries get 409 `payment_in_progress` until the marker is older than the payment timeout plus slack; then a retry may start the payment | No | test `payment marker goes stale after the timeout`; real kill: `TestRow12KilledAfterPaymentMarker` |
-| 13 | The API dies **during the payment** | The marker; the hold; the real payment's outcome is unknown | Same as 12. **In a real system the payment may have been taken**, and a retry after the marker goes stale would pay again unless the provider deduplicates on a key (for example the hold id). The simulated provider has no state, so this is **a limitation, not solved** (see [limitations.md](limitations.md)) | A possible double charge with a real provider | simulated provider only; real kill: `TestRow13KilledDuringPayment` |
+| 12 | The API dies **after the payment marker commits, before the payment starts** | The marker (`payment_started_at`) | As in [the payment gap](#the-payment-gap). No payment has started yet, so no money is involved | No | test `payment marker goes stale after the timeout`; real kill: `TestRow12KilledAfterPaymentMarker` |
+| 13 | The API dies **during the payment** | The marker; the hold; the real payment's outcome is unknown | As in [the payment gap](#the-payment-gap). Here the first payment **may or may not** have been taken | No double sale; a possible double charge with a real provider | simulated provider only; real kill: `TestRow13KilledDuringPayment` |
 | 14 | The payment **fails or times out** | A hold the buyer no longer wants | The server releases it, on a context that survives a client disconnect. A timeout is treated as a failure although its real outcome is unknown | No | tests `TestPaymentFailureReleasesTheHold`, `TestPaymentTimeoutReleasesTheHold`; the disconnect case: **not tested** |
-| 15 | The API dies **after the payment succeeded, before the confirm commits** | Paid, not booked; the hold persists (a hold is a soft lease, D4) | A retry (after the marker goes stale) confirms if the hold is still theirs. If someone took the item meanwhile the confirm is rejected: **paid but lost**, counted and not refunded (the payment is simulated) | No double sale | late-confirm tests (`late confirm on an untouched item wins`, `late confirm after takeover is rejected`) and the `paid_but_lost` counter; real kill: `TestRow15KilledAfterPayment` |
-| 16 | The confirm transaction **fails** (database error) | Nothing booked; the hold intact | The buyer retries | No | real kill: `TestRow16KilledBeforeConfirmCommit` |
+| 15 | The API dies **after the payment succeeded, before the confirm commits** | Paid, not booked; the hold persists (a hold is a soft lease, D4) | As in [the payment gap](#the-payment-gap). Here the first payment **did** succeed | No double sale; a possible double charge with a real provider | late-confirm tests (`late confirm on an untouched item wins`, `late confirm after takeover is rejected`) and the `paid_but_lost` counter; real kill: `TestRow15KilledAfterPayment` |
+| 16 | The confirm transaction **fails** (database error), or the API dies **inside it, before the commit** | Nothing booked and the hold intact (the transaction rolls back), but the payment marker is still set, and the payment had already succeeded outside the transaction | As in [the payment gap](#the-payment-gap). Here too the payment **did** succeed | No double sale; a possible double charge with a real provider | real kill: `TestRow16KilledBeforeConfirmCommit` |
 | 17 | The API dies **after the confirm commits, before the reply** | The booking exists | A retried confirm finds it and answers `confirmed, replayed`; no second booking | No | simulated: `confirm retry is idempotent`, `TestConfirmRetryAfterSuccessIsReplayed`; real kill: `TestRow17KilledBeforeConfirmReply` |
 | 18 | The gate's sold marker fails to write | Nothing | Harmless: the next request reaches the database, which answers `unavailable`, and the gate refills | No | not tested separately; the failed-open counter is tested |
 | 19 | A confirm and a **takeover of the expired hold** happen at the same instant | One writer wins on the row | The conditional write decides: either the late confirm wins (nobody took the item) or it is rejected. Never both; the unique index is the final backstop | No | test `confirm racing a takeover never double sells` (25 rounds); under load: `bench e4` plan `expiry-race` (15 runs, 0 violations) |
@@ -48,11 +59,27 @@ How to read the *Tested* column. **test** = an automated test that runs against 
 | 22 | **Two API instances** serve the same items | None | The row is the single point of decision, so instances cannot disagree | No | tests with concurrent buyers; two real instances: *planned* |
 | 23 | **Clocks differ** between instances | None | Not an issue by design: every expiry decision uses the database clock | No | not tested (by construction) |
 
+## The payment gap
+
+Rows 12, 13, 15 and 16 are the same situation seen from different crash points. The payment runs **outside any transaction**, between the payment marker (row 12) and the booking transaction (row 16). If the API dies, or the confirm transaction fails, anywhere in that stretch, the same state is left behind and the same recovery follows. It is written once here and the rows refer to it.
+
+**What is left behind:** the item still held by the buyer, no booking, and the payment marker still set (clearing the marker is part of the booking transaction, which rolled back or never ran).
+
+**What the buyer's retry gets**, in order:
+
+1. **The marker is fresh** (younger than the payment timeout plus slack): 409 `payment_in_progress`. The server cannot tell a dead payment from one still running, so it waits.
+2. **The marker is stale:** it counts as abandoned. The retry starts a **new payment** (nothing records that an earlier one may have succeeded) and then confirms if the hold is still the buyer's. A late confirm still wins if nobody took the item (D4).
+3. **The hold expired and someone took the item:** the confirm is rejected, 409 `hold_lost`. If the first payment had succeeded, this is **paid but lost**: counted only when the payment and the failed confirm happen in one request, so after a crash the `paid_but_lost` counter does not move.
+
+**What it means for the money.** The item is booked at most once, because Postgres alone arbitrates, so there is never a double sale. But with a **real** payment provider the buyer could be charged **twice** (step 2) or charged with **no item** (step 3), unless the provider deduplicates charges on a key (for example one derived from the hold) and a reconciliation job refunds the unmatched ones. The simulated provider keeps no state and charges nothing, so this is **a limitation, not solved** (see [limitations.md](limitations.md)).
+
+**What differs between the rows:** whether the first payment could have been taken. Row 12: no payment has started. Row 13: it may or may not have been taken. Rows 15 and 16: it succeeded.
+
 ## Reading the table in one sentence each
 
 - **Before a commit** nothing exists, so the client simply retries.
 - **After a commit** the hold or booking exists, and every later failure is a retry of an idempotent step.
-- **The only place a duplicate effect can arise** is "the payment happened but the record of it was lost" (rows 13 and 15). It cannot produce a double sale, because Postgres alone arbitrates, but with a real payment provider it could produce a double charge.
+- **The only place a duplicate effect can arise** is "the payment happened but the record of it was lost" (rows 13, 15 and 16, see [the payment gap](#the-payment-gap)). It cannot produce a double sale, because Postgres alone arbitrates, but with a real payment provider it could produce a double charge.
 - **No step holds a lock across a network call**: the reserve transaction is short, and the payment runs outside any transaction.
 
 ## What is tested for real, and what is not
