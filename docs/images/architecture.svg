@@ -48,7 +48,7 @@
 
   <!-- postgres -->
   <path class="db" d="M868,150 a64,11 0 0 1 128,0 v156 a64,11 0 0 1 -128,0 z"/><path class="db" fill="none" d="M868,150 a64,11 0 0 0 128,0"/>
-  <text class="h" x="932" y="206">PostgreSQL</text><text class="t" x="932" y="226">system of record</text><text class="s" x="932" y="246">items, holds, bookings</text><text class="s" x="932" y="263">unique index: one</text><text class="s" x="932" y="278">confirmed booking per item</text>
+  <text class="h" x="932" y="206">PostgreSQL</text><text class="t" x="932" y="226">system of record</text><text class="s" x="932" y="246">items, holds, bookings</text><text class="s" x="932" y="263">unique index: one</text><text class="s" x="932" y="278">confirmed booking</text><text class="s" x="932" y="293">per item</text>
 
   <!-- redis -->
   <path class="hint" d="M176,420 a80,10 0 0 1 160,0 v62 a80,10 0 0 1 -160,0 z"/><path class="hint" fill="none" d="M176,420 a80,10 0 0 0 160,0"/>
